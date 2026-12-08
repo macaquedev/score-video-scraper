@@ -3,6 +3,7 @@ import argparse
 import os
 import sys
 import shutil
+import time
 import cv2
 import numpy as np
 import yt_dlp
@@ -13,17 +14,43 @@ from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
 
 
-def download_video(url, output_path="video.mp4"):
-    ydl_opts = {
-        'format': 'best',
-        'outtmpl': output_path,
-        'quiet': False,
-    }
+DOWNLOAD_CLIENTS = ['default', 'android_vr', 'web_safari', 'tv']
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        ydl.download([url])
 
-    return output_path
+def download_video(url, output_path="video.mp4", attempts=6):
+    last_error = None
+
+    for attempt in range(attempts):
+        client = DOWNLOAD_CLIENTS[attempt % len(DOWNLOAD_CLIENTS)]
+        ydl_opts = {
+            'format': 'bestvideo[vcodec^=avc1]/bestvideo[vcodec^=vp9]/bestvideo[vcodec!^=av01]/bestvideo/best',
+            'outtmpl': output_path,
+            'quiet': True,
+            'retries': 10,
+            'fragment_retries': 10,
+            'extractor_retries': 5,
+            'http_chunk_size': 10485760,
+            'overwrites': True,
+            'remux_video': 'mp4',
+        }
+        if client != 'default':
+            ydl_opts['extractor_args'] = {'youtube': {'player_client': [client]}}
+
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url)
+                print(f"Downloaded: {info.get('title', url)}")
+                height = info.get('height') or info.get('requested_formats', [{}])[0].get('height')
+                if height:
+                    print(f"Resolution: {height}p")
+            return output_path
+        except yt_dlp.utils.DownloadError as e:
+            last_error = e
+            if attempt + 1 < attempts:
+                print(f"Download attempt {attempt + 1} failed ({client}), retrying...", file=sys.stderr)
+                time.sleep(2)
+
+    raise SystemExit(f"Download failed after {attempts} attempts: {last_error}")
 
 
 def crop_black_borders(image, threshold=30):
@@ -41,6 +68,33 @@ def crop_black_borders(image, threshold=30):
     cropped = image[y:y+h, x:x+w]
 
     return cropped
+
+
+def crop_white_borders(image, margin=10):
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    height, width = gray.shape
+
+    row_mins = np.min(gray, axis=1)
+
+    top = 0
+    for i in range(height):
+        if row_mins[i] < 255:
+            top = i
+            break
+
+    bottom = height
+    for i in range(height - 1, -1, -1):
+        if row_mins[i] < 255:
+            bottom = i + 1
+            break
+
+    top = max(0, top - margin)
+    bottom = min(height, bottom + margin)
+
+    if bottom <= top:
+        return image
+
+    return image[top:bottom, :, :]
 
 
 def frames_are_identical(frame1, frame2, threshold=0.95):
@@ -111,6 +165,7 @@ def extract_unique_frames(video_path, output_dir, threshold=0.95, sample_interva
 
         if prev_frame is None or not frames_are_identical(prev_frame, frame, threshold):
             cropped_frame = crop_black_borders(frame)
+            cropped_frame = crop_white_borders(cropped_frame)
             output_path = os.path.join(output_dir, f"frame_{saved_count:06d}.png")
             cv2.imwrite(output_path, cropped_frame)
             saved_count += 1
@@ -123,7 +178,7 @@ def extract_unique_frames(video_path, output_dir, threshold=0.95, sample_interva
     print(f"\nDone! Saved {saved_count} unique frames out of {frame_count - start_frame} processed frames")
 
 
-def create_pdf(frames_dir, output_pdf, orientation="portrait", page_breaks=None, crop=None, preview_only=False):
+def create_pdf(frames_dir, output_pdf, orientation="portrait", page_breaks=None, crop=None, preview_only=False, jpeg_quality=85):
     import tempfile
     import os as os_module
     import shutil
@@ -176,8 +231,8 @@ def create_pdf(frames_dir, output_pdf, orientation="portrait", page_breaks=None,
                     img.save(str(img_path), 'PNG')
 
             # Save processed image to temp directory
-            temp_img_path = os_module.path.join(temp_dir, f"img_{idx:06d}.png")
-            img.save(temp_img_path, 'PNG')
+            temp_img_path = os_module.path.join(temp_dir, f"img_{idx:06d}.jpg")
+            img.convert('L' if img.mode in ('L', 'LA') else 'RGB').save(temp_img_path, 'JPEG', quality=jpeg_quality, optimize=True)
             processed_images.append((temp_img_path, img.size[0], img.size[1]))
             img.close()
 
@@ -191,76 +246,92 @@ def create_pdf(frames_dir, output_pdf, orientation="portrait", page_breaks=None,
 
         c = canvas.Canvas(output_pdf, pagesize=(page_width, page_height))
 
-        # Generate PDF pages - fit as many images as possible per page
         print("Generating PDF pages...")
 
-        # Get manual page break boundaries
         manual_breaks = sorted(list(page_break_set))
         section_starts = [0] + [b + 1 for b in manual_breaks]
         section_ends = [b + 1 for b in manual_breaks] + [len(processed_images)]
 
         page_num = 0
-        max_width = page_width * 0.9
-        max_height = page_height * 0.9
+        page_margin = 30
+        frame_spacing = 15
+        max_width = page_width - (2 * page_margin)
+        usable_height = page_height - (2 * page_margin)
+
+        def pack_frames_greedy(frames):
+            pages = []
+            idx = 0
+            while idx < len(frames):
+                page = []
+                total_h = 0
+                while idx < len(frames):
+                    img_path, img_width, img_height = frames[idx]
+                    scale = min(1.0, max_width / img_width)
+                    scaled_w = img_width * scale
+                    scaled_h = img_height * scale
+                    spacing = frame_spacing if page else 0
+                    if total_h + spacing + scaled_h <= usable_height:
+                        page.append((img_path, scaled_w, scaled_h))
+                        total_h += spacing + scaled_h
+                        idx += 1
+                    else:
+                        break
+                if not page and idx < len(frames):
+                    img_path, img_width, img_height = frames[idx]
+                    scale = min(max_width / img_width, usable_height / img_height)
+                    page.append((img_path, img_width * scale, img_height * scale))
+                    idx += 1
+                if page:
+                    pages.append(page)
+            return pages
+
+        def balance_last_pages(pages):
+            if len(pages) < 2:
+                return pages
+            last = pages[-1]
+            second_last = pages[-2]
+            if len(last) < len(second_last):
+                combined = second_last + last
+                total = len(combined)
+                split = (total + 1) // 2
+                pages[-2] = combined[:split]
+                pages[-1] = combined[split:]
+            return pages
 
         for section_idx in range(len(section_starts)):
             section_start = section_starts[section_idx]
             section_end = section_ends[section_idx]
-
-            # Get images for this section
             section_images = processed_images[section_start:section_end]
 
             print(f"Section {section_idx + 1}: frames {section_start}-{section_end-1}")
 
-            # Pack images into pages, fitting as many as possible
-            idx = 0
-            while idx < len(section_images):
-                page_images = []
-                current_height = 0
+            pages = pack_frames_greedy(section_images)
+            pages = balance_last_pages(pages)
 
-                # Add images to current page until we run out of space
-                while idx < len(section_images):
-                    img_path, img_width, img_height = section_images[idx]
+            for page_images in pages:
+                page_num += 1
+                print(f"Creating page {page_num} with {len(page_images)} frames")
 
-                    # Scale to fit page width
-                    scale = min(1.0, max_width / img_width)
-                    scaled_width = img_width * scale
-                    scaled_height = img_height * scale
+                total_frame_height = sum(h for _, _, h in page_images)
 
-                    # Check if this image fits on current page
-                    if current_height + scaled_height <= max_height:
-                        page_images.append((img_path, scaled_width, scaled_height))
-                        current_height += scaled_height
-                        idx += 1
-                    else:
-                        break
+                if len(page_images) == 2:
+                    gap = frame_spacing
+                    total_with_gap = total_frame_height + gap
+                    y_pos = page_height - (page_height - total_with_gap) / 2
+                else:
+                    num_gaps = len(page_images) - 1
+                    remaining_space = usable_height - total_frame_height
+                    gap = remaining_space / num_gaps if num_gaps > 0 else 0
+                    y_pos = page_height - page_margin
 
-                # If we couldn't fit any images, force add one (image too tall for page)
-                if not page_images and idx < len(section_images):
-                    img_path, img_width, img_height = section_images[idx]
-                    scale = min(max_width / img_width, max_height / img_height)
-                    scaled_width = img_width * scale
-                    scaled_height = img_height * scale
-                    page_images.append((img_path, scaled_width, scaled_height))
-                    idx += 1
+                for i, (img_path, img_width, img_height) in enumerate(page_images):
+                    x_offset = (page_width - img_width) / 2
+                    y_pos -= img_height
+                    c.drawImage(img_path, x_offset, y_pos, width=img_width, height=img_height)
+                    if i < len(page_images) - 1:
+                        y_pos -= gap
 
-                # Render page
-                if page_images:
-                    page_num += 1
-                    total_height = sum(h for _, _, h in page_images)
-                    print(f"Creating page {page_num} with {len(page_images)} frames")
-
-                    y_offset = (page_height - total_height) / 2
-
-                    for img_path, img_width, img_height in page_images:
-                        x_offset = (page_width - img_width) / 2
-                        y_position = page_height - y_offset - img_height
-
-                        c.drawImage(img_path, x_offset, y_position, width=img_width, height=img_height)
-
-                        y_offset += img_height
-
-                    c.showPage()
+                c.showPage()
 
         print("Saving PDF...")
         c.save()
