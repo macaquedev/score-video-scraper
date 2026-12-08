@@ -3,6 +3,10 @@ let selectedIndices = new Set();
 let lastClicked = null;
 let cropValues = { top: 0, bottom: 0, left: 0, right: 0 };
 
+function getOrientation() {
+  return document.getElementById('orientation-select').value;
+}
+
 // Load frames on startup
 document.addEventListener('DOMContentLoaded', async () => {
   await loadFrames();
@@ -218,7 +222,7 @@ function setupEventListeners() {
     try {
       showLoading(true, 'Saving frames and generating PDF...', null);
 
-      const result = await window.electronAPI.saveFrames(frames, cropValues);
+      const result = await window.electronAPI.saveFrames(frames, cropValues, getOrientation());
 
       showLoading(false);
       alert(result.message);
@@ -235,7 +239,7 @@ function setupEventListeners() {
       console.log('Generating preview with crop values:', cropValues);
       showLoading(true, 'Generating PDF preview...', null);
 
-      const result = await window.electronAPI.previewPdf(frames, cropValues);
+      const result = await window.electronAPI.previewPdf(frames, cropValues, getOrientation());
 
       showLoading(false);
       if (result.success) {

@@ -72,7 +72,12 @@ ipcMain.handle('load-frames', async () => {
   }
 });
 
-ipcMain.handle('save-frames', async (event, frames, cropValues) => {
+function normalizeOrientation(value) {
+  return value === 'landscape' ? 'landscape' : 'portrait';
+}
+
+ipcMain.handle('save-frames', async (event, frames, cropValues, orientation = 'portrait') => {
+  orientation = normalizeOrientation(orientation);
   const framesDir = path.join(process.cwd(), 'frames');
   const tempDir = path.join(framesDir, 'temp_rename');
   const metadataPath = path.join(framesDir, '.metadata.json');
@@ -131,7 +136,7 @@ ipcMain.handle('save-frames', async (event, frames, cropValues) => {
     return new Promise((resolve, reject) => {
       const pageBreaksStr = JSON.stringify(pageBreaks);
       const cropStr = JSON.stringify(cropValues);
-      const pythonCode = `from scraper import create_pdf; import json; page_breaks = json.loads('${pageBreaksStr}'); crop = json.loads('${cropStr}'); create_pdf('frames', 'output.pdf', 'portrait', page_breaks, crop); print('PDF created successfully')`;
+      const pythonCode = `from scraper import create_pdf; import json; page_breaks = json.loads('${pageBreaksStr}'); crop = json.loads('${cropStr}'); create_pdf('frames', 'output.pdf', '${orientation}', page_breaks, crop); print('PDF created successfully')`;
       console.log('Spawning Python process with page breaks:', pageBreaks, 'crop:', cropValues);
 
       const child = spawn('uv', ['run', 'python', '-u', '-c', pythonCode], {
@@ -186,7 +191,8 @@ ipcMain.handle('save-frames', async (event, frames, cropValues) => {
   }
 });
 
-ipcMain.handle('preview-pdf', async (event, frames, cropValues) => {
+ipcMain.handle('preview-pdf', async (event, frames, cropValues, orientation = 'portrait') => {
+  orientation = normalizeOrientation(orientation);
   const framesDir = path.join(process.cwd(), 'frames');
   const previewPdf = path.join(process.cwd(), 'preview.pdf');
   const metadataPath = path.join(framesDir, '.metadata.json');
@@ -216,7 +222,7 @@ ipcMain.handle('preview-pdf', async (event, frames, cropValues) => {
     return new Promise((resolve, reject) => {
       const pageBreaksStr = JSON.stringify(currentPageBreaks);
       const cropStr = JSON.stringify(cropValues);
-      const pythonCode = `from scraper import create_pdf; import json; page_breaks = json.loads('${pageBreaksStr}'); crop = json.loads('${cropStr}'); create_pdf('frames', 'preview.pdf', 'portrait', page_breaks, crop, preview_only=True); print('Preview PDF created')`;
+      const pythonCode = `from scraper import create_pdf; import json; page_breaks = json.loads('${pageBreaksStr}'); crop = json.loads('${cropStr}'); create_pdf('frames', 'preview.pdf', '${orientation}', page_breaks, crop, preview_only=True); print('Preview PDF created')`;
       console.log('Spawning Python process for preview');
 
       const child = spawn('uv', ['run', 'python', '-u', '-c', pythonCode], {
